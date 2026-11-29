@@ -2,7 +2,7 @@ name: Code Quality and Tests
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
     branches: [master]
 
 permissions:
@@ -12,7 +12,6 @@ jobs:
   code-validation:
     name: Code Validation
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout PR code
         uses: actions/checkout@v4
@@ -32,3 +31,63 @@ jobs:
 
       - name: Run all unit tests
         run: python -m pytest tests/ -v
+
+  jira-gate:
+    name: Jira Agentic Review Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify Jira issue
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class RejectRedirects(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          keys = set(re.findall(
+              r"\b[A-Z][A-Z0-9]*-[0-9]+\b", os.environ["PR_TITLE"]
+          ))
+          if len(keys) != 1:
+              raise SystemExit("Put exactly one Jira issue key in the PR title, e.g. SS-5.")
+          key = keys.pop()
+
+          base_url = os.environ["JIRA_BASE_URL"].rstrip("/")
+          email = os.environ["JIRA_EMAIL"]
+          token = os.environ["JIRA_API_TOKEN"]
+
+          if not all((base_url, email, token)):
+              raise SystemExit("Jira credentials are unavailable to this run.")
+          if not re.fullmatch(r"https://[a-z0-9-]+\.atlassian\.net", base_url):
+              raise SystemExit("JIRA_BASE_URL must be the HTTPS Jira Cloud site URL.")
+
+          credentials = base64.b64encode(f"{email}:{token}".encode()).decode()
+          request = Request(
+              f"{base_url}/rest/api/3/issue/{key}?fields=summary",
+              headers={"Accept": "application/json", "Authorization": f"Basic {credentials}"},
+          )
+
+          try:
+              with build_opener(RejectRedirects()).open(request, timeout=15) as response:
+                  issue = json.load(response)
+          except HTTPError as error:
+              raise SystemExit(f"Jira returned HTTP {error.code} for {key}.") from None
+          except (URLError, TimeoutError, ValueError):
+              raise SystemExit(f"Could not read a valid Jira response for {key}.") from None
+
+          if not isinstance(issue, dict) or issue.get("key") != key:
+              raise SystemExit(f"Jira did not return the exact issue key {key}.")
+
+          print(f"Verified Jira issue {key}.")
+          PY
